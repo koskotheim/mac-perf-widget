@@ -1,7 +1,13 @@
 import Foundation
 import Darwin
 import AppKit
+import IOKit.pwr_mgt
 import Combine
+
+struct SleepBlockerInfo: Equatable {
+    let pid: Int32
+    let name: String
+}
 
 enum ProcessCategory: String, Equatable {
     case system = "SYS"
@@ -46,7 +52,7 @@ struct ProcessDiagnostics: Equatable {
     let windowServerMemGB: Double
     let dockerVMCPU: Double
     let dockerVMMemGB: Double
-    let isAmphetamineRunning: Bool
+    let sleepBlocker: SleepBlockerInfo?
 
     static let empty = ProcessDiagnostics(
         chromeMemGB: 0,
@@ -58,7 +64,7 @@ struct ProcessDiagnostics: Equatable {
         windowServerMemGB: 0,
         dockerVMCPU: 0,
         dockerVMMemGB: 0,
-        isAmphetamineRunning: false
+        sleepBlocker: nil
     )
 }
 
@@ -138,6 +144,8 @@ final class SystemMonitor: ObservableObject {
 
     /// Callback to deliver Chrome process snapshots from our single shared ps scan
     var onChromeProcessesSampled: (([ChromeProcessItem]) -> Void)?
+    /// User-supplied custom process descriptions from config.json
+    var customProcessDescriptions: [String: CustomProcessEntry] = [:]
 
     private var prevCPUTicks: (user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)?
     private var prevNetBytes: (inBytes: UInt64, outBytes: UInt64, time: Date)?
@@ -215,12 +223,15 @@ final class SystemMonitor: ObservableObject {
         let sortMode = processSort
         let myUID = getuid()
         let myPID = getpid()
+        let customDescriptions = customProcessDescriptions
 
         bgQueue.async { [weak self] in
             guard let self else { return }
             defer {
                 DispatchQueue.main.async { self.isScanningProcesses = false }
             }
+
+            let sleepBlocker = Self.detectSleepBlocker(myUID: myUID)
 
             let flag = sortMode == .cpu ? "-Arcwwwxo" : "-Amcwwwxo"
             let proc = Process()
@@ -247,7 +258,6 @@ final class SystemMonitor: ObservableObject {
                 var windowServerRSSKB: Double = 0
                 var dockerVMCPU: Double = 0
                 var dockerVMRSSKB: Double = 0
-                var amphetamineRunning = false
 
                 for line in output.split(separator: "\n").dropFirst() {
                     let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -298,7 +308,7 @@ final class SystemMonitor: ObservableObject {
                     }
 
                     if isRenderer && canKill {
-                        let meta = Self.describeProcess(name: displayName, path: execPath, args: args, uid: uid)
+                        let meta = Self.describeProcess(name: displayName, path: execPath, args: args, uid: uid, custom: customDescriptions)
                         let candidate = ProcessInfoItem(
                             pid: pid, uid: uid, cpuPercent: cpu, rssMB: rssMB,
                             name: displayName, friendlyName: meta.friendlyName,
@@ -323,12 +333,10 @@ final class SystemMonitor: ObservableObject {
                     } else if displayName == "com.apple.Virtualization.VirtualMachine" || args.contains("com.docker.backend") {
                         dockerVMCPU += cpu
                         dockerVMRSSKB += rssKB
-                    } else if displayName == "Amphetamine" {
-                        amphetamineRunning = true
                     }
 
                     if items.count < 22 {
-                        let meta = Self.describeProcess(name: displayName, path: execPath, args: args, uid: uid)
+                        let meta = Self.describeProcess(name: displayName, path: execPath, args: args, uid: uid, custom: customDescriptions)
                         items.append(ProcessInfoItem(
                             pid: pid,
                             uid: uid,
@@ -357,7 +365,7 @@ final class SystemMonitor: ObservableObject {
                     windowServerMemGB: windowServerRSSKB / 1_048_576.0,
                     dockerVMCPU: dockerVMCPU,
                     dockerVMMemGB: dockerVMRSSKB / 1_048_576.0,
-                    isAmphetamineRunning: amphetamineRunning
+                    sleepBlocker: sleepBlocker
                 )
 
                 DispatchQueue.main.async {
@@ -373,14 +381,70 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
+    /// Generic macOS keep-awake / sleep-blocker detection via IOKit IOPMCopyAssertionsByProcess.
+    /// Catches Amphetamine, caffeinate, KeepingYouAwake, Lungo, etc. without hardcoding a single app.
+    private static func detectSleepBlocker(myUID: uid_t) -> SleepBlockerInfo? {
+        var ref: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&ref) == kIOReturnSuccess,
+              let dict = ref?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else {
+            return nil
+        }
+
+        let ignoreNames: Set<String> = [
+            "powerd", "WindowServer", "coreaudiod", "bluetoothd", "mds", "mds_stores",
+            "backupd", "UserEventAgent", "Google Chrome", "Safari", "Firefox", "Arc", "Electron"
+        ]
+        let knownKeepAwake: Set<String> = [
+            "Amphetamine", "caffeinate", "KeepingYouAwake", "Lungo", "Caffeinated", "Owly", "Caffeine"
+        ]
+
+        var fallback: SleepBlockerInfo?
+
+        for (pidNum, assertions) in dict {
+            let pid = pidNum.int32Value
+            guard pid > 1 else { continue }
+            for a in assertions {
+                let type = (a["AssertType"] as? String) ?? ""
+                let isSleepBlock = type == "PreventUserIdleSystemSleep" || type == "PreventUserIdleDisplaySleep"
+                guard isSleepBlock else { continue }
+
+                let procName = (a["Process Name"] as? String)
+                    ?? NSRunningApplication(processIdentifier: pid)?.localizedName
+                    ?? ""
+                guard !procName.isEmpty, !ignoreNames.contains(procName) else { continue }
+
+                if knownKeepAwake.contains(procName) {
+                    return SleepBlockerInfo(pid: pid, name: procName)
+                }
+                // Check if assertion has been held for > 2 hours
+                if let startTime = a["AssertionTrueSince"] as? Date,
+                   Date().timeIntervalSince(startTime) > 7200 {
+                    fallback = SleepBlockerInfo(pid: pid, name: procName)
+                }
+            }
+        }
+        return fallback
+    }
+
     // MARK: - Human-Readable Process Descriptions
 
     private static func describeProcess(
         name: String,
         path: String,
         args: String,
-        uid: uid_t
+        uid: uid_t,
+        custom: [String: CustomProcessEntry]
     ) -> (friendlyName: String, summary: String, detail: String, category: ProcessCategory) {
+        // 0. User-configured custom process description from config.json
+        if let entry = custom[name] {
+            let cat = ProcessCategory(rawValue: entry.category?.uppercased() ?? "") ?? .app
+            return (
+                entry.friendlyName,
+                entry.summary,
+                entry.detail ?? entry.summary,
+                cat
+            )
+        }
         // 1. Chrome process subtypes
         if args.contains("Google Chrome") {
             if args.contains("--extension-process") {
@@ -533,18 +597,16 @@ final class SystemMonitor: ObservableObject {
         }
     }
 
-    func quitAmphetamine(completion: @escaping (String) -> Void) {
-        let apps = NSWorkspace.shared.runningApplications.filter {
-            $0.localizedName == "Amphetamine" || $0.bundleIdentifier?.lowercased().contains("amphetamine") == true
+    func quitAppByPID(_ pid: Int32, name: String, completion: @escaping (String) -> Void) {
+        guard pid > 1 && pid != getpid() else { return }
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            app.terminate()
+        } else {
+            kill(pid, SIGTERM)
         }
-        guard !apps.isEmpty else {
-            completion("Amphetamine is not running")
-            return
-        }
-        for app in apps { app.terminate() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.refreshProcesses()
-            completion("Quit Amphetamine — sleep is re-enabled")
+            completion("Quit \(name) — sleep assertions cleared")
         }
     }
 

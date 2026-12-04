@@ -1,0 +1,11 @@
+{
+  "id": "ollama",
+  "title": "Ollama",
+  "icon": "brain",
+  "detectPath": "/usr/local/bin/ollama",
+  "command": ["python3", "./ollama.py"],
+  "intervalSeconds": 15,
+  "onlyWhenTabActive": false,
+  "showSummaryCard": true,
+  "enabled": true
+}

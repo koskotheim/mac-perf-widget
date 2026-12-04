@@ -7,8 +7,6 @@ final class WidgetPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Ensures clicks on buttons inside the floating/desktop panel fire immediately on the
-/// very first click even while another application has focus.
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
@@ -16,11 +14,16 @@ final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let configStore = ConfigStore()
     private let powerMonitor = PowerMonitor()
     private let systemMonitor = SystemMonitor()
     private let dockerManager = DockerManager()
     private let chromeManager = ChromeManager()
+    private let pluginManager = PluginManager()
     private let uiState: WidgetUIState
+
+    private let dockerInstalled: Bool
+    private let chromeInstalled: Bool
 
     private var panel: WidgetPanel!
     private var statusItem: NSStatusItem!
@@ -28,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var mainTimer: Timer?
     private var tickCount: Int = 0
-    private var activeTab: WidgetTab = .overview
+    private var activeTab: TabDestination = .overview
     private var isScreenAsleep: Bool = false
     private var lastStatusTitle: String = ""
 
@@ -41,6 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let compactHeight: CGFloat = 154
     private let expandedHeight: CGFloat = 478
 
+    private var dockerActive: Bool {
+        configStore.isModuleActive(configStore.config.modules.docker, autoDetected: dockerInstalled)
+    }
+
     override init() {
         let savedFloat = UserDefaults.standard.object(forKey: "widgetFloatOnTop") != nil
             ? UserDefaults.standard.bool(forKey: "widgetFloatOnTop")
@@ -49,11 +56,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ? UserDefaults.standard.bool(forKey: "widgetIsCompact")
             : false
         self.uiState = WidgetUIState(floatOnTop: savedFloat, isCompact: savedCompact)
+        self.dockerInstalled = ConfigStore.isDockerInstalled()
+        self.chromeInstalled = ConfigStore.isChromeInstalled()
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+
+        applyConfigToMonitors()
 
         systemMonitor.onChromeProcessesSampled = { [weak self] procs in
             self?.chromeManager.updateProcesses(procs)
@@ -76,9 +87,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainTimer?.invalidate()
     }
 
+    private func applyConfigToMonitors() {
+        let cfg = configStore.config
+        powerMonitor.refreshInterval = max(1.0, cfg.refreshIntervalSeconds)
+        systemMonitor.customProcessDescriptions = cfg.customProcessDescriptions
+        chromeManager.extraHeavyDomains = cfg.extraHeavyChromeDomains
+    }
+
+    private func reloadConfigAndPlugins() {
+        configStore.reload()
+        applyConfigToMonitors()
+        pluginManager.reloadPlugins()
+        systemMonitor.refreshProcesses()
+        if dockerActive {
+            dockerManager.refresh(includeStats: false)
+        }
+        restartScheduler()
+        uiState.showToast("Reloaded config & \(pluginManager.plugins.count) plugin(s)")
+    }
+
     private func setFloatOnTop(_ newValue: Bool, showToast: Bool = true) {
         guard uiState.floatOnTop != newValue else { return }
-        // Update @Published immediately so SwiftUI button reflects the click in 0ms
         uiState.floatOnTop = newValue
         if showToast {
             uiState.showToast(newValue ? "Floating above windows" : "Pinned to Desktop level")
@@ -116,7 +145,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tickCount &+= 1
         let visible = panel?.isVisible ?? true
 
-        // Both dispatch immediately onto background queues — main thread stays 100% responsive
         powerMonitor.refresh()
         systemMonitor.refreshMetrics()
 
@@ -128,10 +156,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             systemMonitor.refreshProcesses()
         }
 
-        let onDockerTab = !uiState.isCompact && activeTab == .docker
-        let dockerEveryTicks = onDockerTab ? 6 : 16
-        if tickCount % dockerEveryTicks == 0 {
-            dockerManager.refresh(includeStats: false)
+        if dockerActive {
+            let onDockerTab = !uiState.isCompact && activeTab == .docker
+            let dockerEveryTicks = onDockerTab ? 6 : 16
+            if tickCount % dockerEveryTicks == 0 {
+                dockerManager.refresh(includeStats: false)
+            }
+        }
+
+        // Poll due external script plugins
+        if !uiState.isCompact {
+            let activePluginID: String?
+            if case .plugin(let id) = activeTab {
+                activePluginID = id
+            } else {
+                activePluginID = nil
+            }
+            pluginManager.pollDuePlugins(activePluginID: activePluginID)
         }
     }
 
@@ -173,7 +214,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             system: systemMonitor,
             docker: dockerManager,
             chrome: chromeManager,
+            configStore: configStore,
+            pluginManager: pluginManager,
             uiState: uiState,
+            dockerInstalled: dockerInstalled,
+            chromeInstalled: chromeInstalled,
             onToggleFloat: { [weak self] in
                 guard let self else { return }
                 self.setFloatOnTop(!self.uiState.floatOnTop)
@@ -181,6 +226,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onToggleCompact: { [weak self] in
                 guard let self else { return }
                 self.setCompact(!self.uiState.isCompact)
+            },
+            onReloadConfig: { [weak self] in
+                self?.reloadConfigAndPlugins()
             },
             onActiveTabChanged: { [weak self] tab, compact in
                 self?.activeTab = tab
@@ -207,7 +255,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let topY = frame.maxY
         frame.size = NSSize(width: widgetWidth, height: newHeight)
         frame.origin.y = topY - newHeight
-        // Non-animated frame resize feels instant and avoids stutter under load
         panel.setFrame(frame, display: true, animate: false)
     }
 
@@ -267,7 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func updateStatusTitle(power r: PowerReading, sys m: SystemMetrics) {
         let cpuPart = String(format: "%.0f%%", m.cpuTotalPercent)
-        let warn = r.cpuSpeedLimit < 95 ? " ⚠️\(r.cpuSpeedLimit)%" : ""
+        let warn = r.cpuSpeedLimit < configStore.config.thresholds.cpuThrottlePercent ? " ⚠️\(r.cpuSpeedLimit)%" : ""
         let nextTitle = r.externalConnected
             ? "⚡\(r.negotiatedWatts)W · \(cpuPart)\(warn)"
             : "🔋\(r.batteryPercent)% · \(cpuPart)\(warn)"
@@ -315,6 +362,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(.separator())
 
+        let openConfig = NSMenuItem(
+            title: "Open Config & Plugins Folder…",
+            action: #selector(openConfigFolder),
+            keyEquivalent: ","
+        )
+        openConfig.target = self
+        menu.addItem(openConfig)
+
+        let reloadCfg = NSMenuItem(
+            title: "Reload Config & Plugins",
+            action: #selector(handleReloadConfig),
+            keyEquivalent: "r"
+        )
+        reloadCfg.target = self
+        menu.addItem(reloadCfg)
+
+        menu.addItem(.separator())
+
         let quitItem = NSMenuItem(
             title: "Quit System & Power Monitor",
             action: #selector(quitApp),
@@ -344,6 +409,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggleFloatOnTop() {
         setFloatOnTop(!uiState.floatOnTop)
+    }
+
+    @objc private func openConfigFolder() {
+        configStore.openConfigFolder()
+    }
+
+    @objc private func handleReloadConfig() {
+        reloadConfigAndPlugins()
     }
 
     @objc private func resetPosition() {

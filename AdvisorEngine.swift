@@ -1,5 +1,15 @@
 import SwiftUI
 
+enum TabDestination: Hashable {
+    case overview
+    case advisor
+    case power
+    case docker
+    case chrome
+    case procs
+    case plugin(String)
+}
+
 enum RecommendationSeverity: Int, Comparable {
     case critical = 3
     case warning = 2
@@ -29,7 +39,7 @@ enum RecommendationSeverity: Int, Comparable {
 enum RecommendationActionKind {
     case killPID(Int32)
     case restartBluetooth
-    case quitAmphetamine
+    case quitApp(pid: Int32, name: String)
     case openChromeDiscards
     case openChromeMemorySaver
     case closeChromeDupes
@@ -38,7 +48,8 @@ enum RecommendationActionKind {
     case quitDockerDesktop
     case pruneDockerCache
     case promptRestart
-    case navigateTab(WidgetTab)
+    case navigateTab(TabDestination)
+    case runPluginAction(pluginID: String, action: PluginActionSpec)
 }
 
 struct RecommendationAction: Identifiable {
@@ -63,17 +74,22 @@ enum AdvisorEngine {
         power r: PowerReading,
         system m: SystemMetrics,
         docker: DockerManager,
-        chrome: ChromeManager
+        chrome: ChromeManager,
+        plugins: PluginManager,
+        config: WidgetConfig,
+        dockerActive: Bool,
+        chromeActive: Bool
     ) -> [RecommendationItem] {
         var items: [RecommendationItem] = []
         let d = m.diagnostics
+        let t = config.thresholds
 
         // 1. CPU Speed Throttling
-        if r.cpuSpeedLimit < 95 {
+        if r.cpuSpeedLimit < t.cpuThrottlePercent {
             var actions: [RecommendationAction] = [
                 RecommendationAction(id: "throttle-power", label: "Power Tab", icon: "bolt.fill", tint: .orange, kind: .navigateTab(.power))
             ]
-            if docker.runningCount > 0 {
+            if dockerActive && docker.runningCount > 0 {
                 actions.append(RecommendationAction(id: "throttle-docker", label: "Stop Docker", icon: "stop.fill", tint: .red, kind: .stopAllDocker))
             }
             items.append(RecommendationItem(
@@ -81,7 +97,7 @@ enum AdvisorEngine {
                 severity: .critical,
                 icon: "flame.fill",
                 title: "CPU Throttled to \(r.cpuSpeedLimit)%",
-                detail: "macOS is capping CPU clock speed due to power or thermal limits. Use a 100W cable/96W brick on a right-side port and reduce load.",
+                detail: "macOS is capping CPU clock speed due to power or thermal limits. Use a higher-wattage cable/brick and reduce heavy background load.",
                 actions: actions
             ))
         }
@@ -113,7 +129,7 @@ enum AdvisorEngine {
         }
 
         // 3. Runaway bluetoothd daemon
-        if d.bluetoothdCPU >= 8.0 {
+        if d.bluetoothdCPU >= t.bluetoothdCpuPercent {
             items.append(RecommendationItem(
                 id: "bluetoothd-high",
                 severity: d.bluetoothdCPU >= 20 ? .critical : .warning,
@@ -126,94 +142,95 @@ enum AdvisorEngine {
             ))
         }
 
-        // 4. Runaway Chrome Renderer Tab
-        if let heavy = d.heaviestChromeRenderer, (heavy.rssMB >= 1000 || heavy.cpuPercent >= 45) {
-            let ramStr = heavy.rssMB >= 1024
-                ? String(format: "%.1f GB", heavy.rssMB / 1024.0)
-                : String(format: "%.0f MB", heavy.rssMB)
-            items.append(RecommendationItem(
-                id: "chrome-heavy-renderer",
-                severity: (heavy.rssMB >= 1800 || heavy.cpuPercent >= 70) ? .critical : .warning,
-                icon: "exclamationmark.bubble.fill",
-                title: "Heavy Chrome Tab (\(ramStr) · \(Int(heavy.cpuPercent))% CPU)",
-                detail: "Renderer PID \(heavy.pid) is consuming heavy resources. Killing it frees RAM immediately & marks that tab 'Aw, Snap!' without losing its URL.",
-                actions: [
-                    RecommendationAction(id: "kill-tab-\(heavy.pid)", label: "Kill Heavy Tab", icon: "xmark.circle.fill", tint: .red, kind: .killPID(heavy.pid)),
-                    RecommendationAction(id: "heavy-discards", label: "Sleep Tabs", icon: "moon.zzz.fill", tint: .blue, kind: .openChromeDiscards)
-                ]
-            ))
+        // 4–6. Chrome Module Checks (only when Chrome module is active)
+        if chromeActive {
+            if let heavy = d.heaviestChromeRenderer, (heavy.rssMB >= t.chromeRendererWarningMB || heavy.cpuPercent >= 45) {
+                let ramStr = heavy.rssMB >= 1024
+                    ? String(format: "%.1f GB", heavy.rssMB / 1024.0)
+                    : String(format: "%.0f MB", heavy.rssMB)
+                items.append(RecommendationItem(
+                    id: "chrome-heavy-renderer",
+                    severity: (heavy.rssMB >= 1800 || heavy.cpuPercent >= 70) ? .critical : .warning,
+                    icon: "exclamationmark.bubble.fill",
+                    title: "Heavy Chrome Tab (\(ramStr) · \(Int(heavy.cpuPercent))% CPU)",
+                    detail: "Renderer PID \(heavy.pid) is consuming heavy resources. Killing it frees RAM immediately & marks that tab 'Aw, Snap!' without losing its URL.",
+                    actions: [
+                        RecommendationAction(id: "kill-tab-\(heavy.pid)", label: "Kill Heavy Tab", icon: "xmark.circle.fill", tint: .red, kind: .killPID(heavy.pid)),
+                        RecommendationAction(id: "heavy-discards", label: "Sleep Tabs", icon: "moon.zzz.fill", tint: .blue, kind: .openChromeDiscards)
+                    ]
+                ))
+            }
+
+            if chrome.duplicateCount > 0 {
+                items.append(RecommendationItem(
+                    id: "chrome-dupes",
+                    severity: .warning,
+                    icon: "doc.on.doc.fill",
+                    title: "\(chrome.duplicateCount) Duplicate Chrome Tab(s)",
+                    detail: "Multiple Chrome tabs are open to identical URLs. Close duplicates while keeping one copy of each.",
+                    actions: [
+                        RecommendationAction(id: "close-dupes", label: "Close \(chrome.duplicateCount) Dupes", icon: "trash.fill", tint: .orange, kind: .closeChromeDupes),
+                        RecommendationAction(id: "view-tabs", label: "Browse Tabs", icon: "globe", tint: .blue, kind: .navigateTab(.chrome))
+                    ]
+                ))
+            }
+
+            if d.chromeMemGB >= t.chromeRamWarningGB {
+                items.append(RecommendationItem(
+                    id: "chrome-ram",
+                    severity: d.chromeMemGB >= 8.0 ? .warning : .tip,
+                    icon: "globe",
+                    title: String(format: "Chrome Using %.1f GB (%d procs)", d.chromeMemGB, d.chromeProcCount),
+                    detail: "Sleep inactive tabs via chrome://discards or turn on Chrome Memory Saver so background tabs release RAM automatically.",
+                    actions: [
+                        RecommendationAction(id: "chrome-discards", label: "Sleep Inactive Tabs", icon: "moon.zzz.fill", tint: .blue, kind: .openChromeDiscards),
+                        RecommendationAction(id: "chrome-memsaver", label: "Memory Saver", icon: "slider.horizontal.3", tint: .cyan, kind: .openChromeMemorySaver)
+                    ]
+                ))
+            }
         }
 
-        // 5. Duplicate Chrome Tabs
-        if chrome.duplicateCount > 0 {
-            items.append(RecommendationItem(
-                id: "chrome-dupes",
-                severity: .warning,
-                icon: "doc.on.doc.fill",
-                title: "\(chrome.duplicateCount) Duplicate Chrome Tab(s)",
-                detail: "Multiple Chrome tabs are open to identical URLs. Close duplicates while keeping one copy of each.",
-                actions: [
-                    RecommendationAction(id: "close-dupes", label: "Close \(chrome.duplicateCount) Dupes", icon: "trash.fill", tint: .orange, kind: .closeChromeDupes),
-                    RecommendationAction(id: "view-tabs", label: "Browse Tabs", icon: "globe", tint: .blue, kind: .navigateTab(.chrome))
-                ]
-            ))
-        }
+        // 7–8. Docker Module Checks (only when Docker module is active)
+        if dockerActive && docker.isDaemonRunning {
+            if docker.unhealthyCount > 0 {
+                let names = docker.containers.filter { $0.isRunning && $0.isUnhealthy }.prefix(2).map(\.name).joined(separator: ", ")
+                items.append(RecommendationItem(
+                    id: "docker-unhealthy",
+                    severity: .warning,
+                    icon: "exclamationmark.octagon.fill",
+                    title: "\(docker.unhealthyCount) Unhealthy Docker Container(s)",
+                    detail: "\(names) — unhealthy containers often waste CPU retrying health checks.",
+                    actions: [
+                        RecommendationAction(id: "stop-unhealthy", label: "Stop Unhealthy", icon: "stop.fill", tint: .orange, kind: .stopUnhealthyDocker),
+                        RecommendationAction(id: "open-docker-uh", label: "Inspect", icon: "shippingbox.fill", tint: .blue, kind: .navigateTab(.docker))
+                    ]
+                ))
+            }
 
-        // 6. High Total Chrome Footprint
-        if d.chromeMemGB >= 4.5 {
-            items.append(RecommendationItem(
-                id: "chrome-ram",
-                severity: d.chromeMemGB >= 8.0 ? .warning : .tip,
-                icon: "globe",
-                title: String(format: "Chrome Using %.1f GB (%d procs)", d.chromeMemGB, d.chromeProcCount),
-                detail: "Sleep inactive tabs via chrome://discards or turn on Chrome Memory Saver so background tabs release RAM automatically.",
-                actions: [
-                    RecommendationAction(id: "chrome-discards", label: "Sleep Inactive Tabs", icon: "moon.zzz.fill", tint: .blue, kind: .openChromeDiscards),
-                    RecommendationAction(id: "chrome-memsaver", label: "Memory Saver", icon: "slider.horizontal.3", tint: .cyan, kind: .openChromeMemorySaver)
-                ]
-            ))
-        }
-
-        // 7. Unhealthy Docker Containers
-        if docker.isDaemonRunning && docker.unhealthyCount > 0 {
-            let names = docker.containers.filter { $0.isRunning && $0.isUnhealthy }.prefix(2).map(\.name).joined(separator: ", ")
-            items.append(RecommendationItem(
-                id: "docker-unhealthy",
-                severity: .warning,
-                icon: "exclamationmark.octagon.fill",
-                title: "\(docker.unhealthyCount) Unhealthy Docker Container(s)",
-                detail: "\(names) — unhealthy containers often waste CPU retrying health checks.",
-                actions: [
-                    RecommendationAction(id: "stop-unhealthy", label: "Stop Unhealthy", icon: "stop.fill", tint: .orange, kind: .stopUnhealthyDocker),
-                    RecommendationAction(id: "open-docker-uh", label: "Inspect", icon: "shippingbox.fill", tint: .blue, kind: .navigateTab(.docker))
-                ]
-            ))
-        }
-
-        // 8. Heavy Docker Footprint
-        if docker.isDaemonRunning && (docker.runningCount >= 8 || d.dockerVMMemGB >= 4.0 || d.dockerVMCPU >= 40.0) {
-            items.append(RecommendationItem(
-                id: "docker-heavy",
-                severity: (docker.runningCount >= 16 || d.dockerVMMemGB >= 6.0) ? .warning : .tip,
-                icon: "shippingbox.fill",
-                title: String(format: "Docker: %d Containers (%.1f GB · %.0f%% CPU)", docker.runningCount, d.dockerVMMemGB, d.dockerVMCPU),
-                detail: "Docker's Linux VM holds large RAM & CPU across \(docker.stacks.count) stacks. Stop unused stacks or quit Docker Desktop when idle.",
-                actions: [
-                    RecommendationAction(id: "docker-stacks", label: "Manage Stacks", icon: "square.stack.3d.up.fill", tint: .cyan, kind: .navigateTab(.docker)),
-                    RecommendationAction(id: "docker-stop-all", label: "Stop All", icon: "stop.fill", tint: .orange, kind: .stopAllDocker),
-                    RecommendationAction(id: "docker-quit", label: "Quit Docker", icon: "power", tint: .red, kind: .quitDockerDesktop)
-                ]
-            ))
+            if docker.runningCount >= t.dockerContainerWarningCount || d.dockerVMMemGB >= 4.0 || d.dockerVMCPU >= 40.0 {
+                items.append(RecommendationItem(
+                    id: "docker-heavy",
+                    severity: (docker.runningCount >= 16 || d.dockerVMMemGB >= 6.0) ? .warning : .tip,
+                    icon: "shippingbox.fill",
+                    title: String(format: "Docker: %d Containers (%.1f GB · %.0f%% CPU)", docker.runningCount, d.dockerVMMemGB, d.dockerVMCPU),
+                    detail: "Docker's Linux VM holds large RAM & CPU across \(docker.stacks.count) stacks. Stop unused stacks or quit Docker Desktop when idle.",
+                    actions: [
+                        RecommendationAction(id: "docker-stacks", label: "Manage Stacks", icon: "square.stack.3d.up.fill", tint: .cyan, kind: .navigateTab(.docker)),
+                        RecommendationAction(id: "docker-stop-all", label: "Stop All", icon: "stop.fill", tint: .orange, kind: .stopAllDocker),
+                        RecommendationAction(id: "docker-quit", label: "Quit Docker", icon: "power", tint: .red, kind: .quitDockerDesktop)
+                    ]
+                ))
+            }
         }
 
         // 9. High Swap / Memory Pressure
-        if m.swapUsedGB >= 4.0 {
+        if m.swapUsedGB >= t.swapWarningGB {
             items.append(RecommendationItem(
                 id: "high-swap",
-                severity: m.swapUsedGB >= 10.0 ? .critical : .warning,
+                severity: m.swapUsedGB >= t.swapCriticalGB ? .critical : .warning,
                 icon: "memorychip.fill",
                 title: String(format: "High Swap Usage (%.1f GB)", m.swapUsedGB),
-                detail: "Heavy memory paging to SSD causes UI stutters. Close heavy apps/Docker or restart your Mac to clear swap cleanly.",
+                detail: "Heavy memory paging to SSD causes UI stutters. Close heavy apps or restart your Mac to clear swap cleanly.",
                 actions: [
                     RecommendationAction(id: "swap-procs", label: "Top RAM Procs", icon: "list.bullet", tint: .blue, kind: .navigateTab(.procs)),
                     RecommendationAction(id: "swap-restart", label: "Restart Mac…", icon: "restart", tint: .orange, kind: .promptRestart)
@@ -221,21 +238,21 @@ enum AdvisorEngine {
             ))
         }
 
-        // 10. Amphetamine Blocking Sleep + Long Uptime
+        // 10. Generic Sleep-Blocker + Long Uptime
         let uptimeDays = Int(m.uptimeSeconds / 86400)
-        if d.isAmphetamineRunning && uptimeDays >= 3 {
+        if let blocker = d.sleepBlocker, uptimeDays >= t.sleepBlockerUptimeDays {
             items.append(RecommendationItem(
-                id: "amphetamine-uptime",
-                severity: uptimeDays >= 14 ? .warning : .tip,
+                id: "sleep-blocker-uptime",
+                severity: uptimeDays >= t.uptimeWarningDays ? .warning : .tip,
                 icon: "cup.and.saucer.fill",
-                title: "Amphetamine Active (\(uptimeDays)d Uptime)",
-                detail: "Preventing sleep for weeks builds up swap, WindowServer bloat, and stuck daemons. Quit Amphetamine or schedule a fresh reboot.",
+                title: "\(blocker.name) Blocking Sleep (\(uptimeDays)d Up)",
+                detail: "Preventing sleep for days builds up swap, WindowServer bloat, and stuck daemons. Quit \(blocker.name) or schedule a fresh reboot.",
                 actions: [
-                    RecommendationAction(id: "quit-amph", label: "Quit Amphetamine", icon: "xmark.circle.fill", tint: .orange, kind: .quitAmphetamine),
+                    RecommendationAction(id: "quit-blocker-\(blocker.pid)", label: "Quit \(blocker.name)", icon: "xmark.circle.fill", tint: .orange, kind: .quitApp(pid: blocker.pid, name: blocker.name)),
                     RecommendationAction(id: "uptime-restart", label: "Restart Mac…", icon: "restart", tint: .blue, kind: .promptRestart)
                 ]
             ))
-        } else if uptimeDays >= 14 {
+        } else if uptimeDays >= t.uptimeWarningDays {
             items.append(RecommendationItem(
                 id: "long-uptime",
                 severity: .tip,
@@ -248,8 +265,8 @@ enum AdvisorEngine {
             ))
         }
 
-        // 11. Disk Space Cleanup (Docker cache)
-        if docker.isDaemonRunning && (m.diskUsedPercent >= 85 || m.diskFreeGB < 100) {
+        // 11. Disk Space Cleanup (Docker cache if Docker active)
+        if dockerActive && docker.isDaemonRunning && (m.diskUsedPercent >= t.diskWarningPercent || m.diskFreeGB < 100) {
             items.append(RecommendationItem(
                 id: "disk-docker-prune",
                 severity: m.diskUsedPercent >= 92 ? .warning : .tip,
@@ -261,6 +278,9 @@ enum AdvisorEngine {
                 ]
             ))
         }
+
+        // 12. External Script Plugin Recommendations
+        items.append(contentsOf: plugins.recommendations())
 
         return items.sorted { a, b in
             if a.severity != b.severity { return a.severity > b.severity }

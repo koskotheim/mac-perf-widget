@@ -1,0 +1,11 @@
+{
+  "id": "dev-ports",
+  "title": "Ports",
+  "icon": "network",
+  "detectPath": "/usr/sbin/lsof",
+  "command": ["python3", "./dev-ports.py"],
+  "intervalSeconds": 15,
+  "onlyWhenTabActive": false,
+  "showSummaryCard": true,
+  "enabled": true
+}

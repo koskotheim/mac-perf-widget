@@ -1,0 +1,11 @@
+{
+  "id": "brew-services",
+  "title": "Brew",
+  "icon": "mug.fill",
+  "detectPath": "/opt/homebrew/bin/brew",
+  "command": ["python3", "./brew-services.py"],
+  "intervalSeconds": 30,
+  "onlyWhenTabActive": false,
+  "showSummaryCard": true,
+  "enabled": true
+}

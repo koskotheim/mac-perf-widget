@@ -124,6 +124,8 @@ final class ChromeManager: ObservableObject {
     private let bgQueue = DispatchQueue(label: "local.kskotheim.chromemgr", qos: .utility)
     /// Optional hook to trigger a shared ps refresh in SystemMonitor
     var onRequestProcessRefresh: (() -> Void)?
+    /// User-supplied extra heavy domains from config.json (domain substring -> badge label)
+    var extraHeavyDomains: [String: String] = [:]
 
     private static let highWeightDomains: [(pattern: String, label: String)] = [
         ("figma.com", "Figma"),
@@ -310,7 +312,13 @@ final class ChromeManager: ObservableObject {
                 }
                 if !norm.isEmpty { seenURLs.insert(norm) }
                 let sameHost = hostCounts[rt.host] ?? 1
-                let (level, reason) = Self.classifyHeaviness(url: rt.url, isDup: isDup, isLoading: rt.loading, sameHostCount: sameHost)
+                let (level, reason) = Self.classifyHeaviness(
+                    url: rt.url,
+                    isDup: isDup,
+                    isLoading: rt.loading,
+                    sameHostCount: sameHost,
+                    extraDomains: self.extraHeavyDomains
+                )
                 items.append(ChromeTabItem(
                     windowID: rt.wid,
                     tabID: rt.tid,
@@ -520,8 +528,19 @@ final class ChromeManager: ObservableObject {
         return h.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression).lowercased()
     }
 
-    private static func classifyHeaviness(url: String, isDup: Bool, isLoading: Bool, sameHostCount: Int) -> (TabHeavinessLevel, String?) {
+    private static func classifyHeaviness(
+        url: String,
+        isDup: Bool,
+        isLoading: Bool,
+        sameHostCount: Int,
+        extraDomains: [String: String]
+    ) -> (TabHeavinessLevel, String?) {
         let lower = url.lowercased()
+        for (pattern, label) in extraDomains {
+            if !pattern.isEmpty && lower.contains(pattern.lowercased()) {
+                return (.high, label)
+            }
+        }
         for entry in highWeightDomains {
             if lower.contains(entry.pattern) {
                 return (.high, entry.label)

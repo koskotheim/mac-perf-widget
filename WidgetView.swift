@@ -1,26 +1,6 @@
 import SwiftUI
 import AppKit
 
-enum WidgetTab: String, CaseIterable {
-    case overview = "Home"
-    case advisor = "Fix"
-    case power = "Power"
-    case docker = "Docker"
-    case chrome = "Chrome"
-    case procs = "Procs"
-
-    var icon: String {
-        switch self {
-        case .overview: return "gauge.with.dots.needle.33percent"
-        case .advisor: return "wand.and.stars"
-        case .power: return "bolt.fill"
-        case .docker: return "shippingbox.fill"
-        case .chrome: return "globe"
-        case .procs: return "cpu"
-        }
-    }
-}
-
 enum DockerViewMode: String, CaseIterable {
     case stacks = "Stacks"
     case containers = "Containers"
@@ -29,6 +9,26 @@ enum DockerViewMode: String, CaseIterable {
 enum ChromeViewMode: String, CaseIterable {
     case processes = "Processes"
     case tabs = "Tabs"
+}
+
+struct TabItemDescriptor: Identifiable {
+    let destination: TabDestination
+    let title: String
+    let icon: String
+    let badgeText: String?
+    let badgeColor: Color
+
+    var id: TabDestination { destination }
+}
+
+struct SummaryTileDescriptor: Identifiable {
+    let id: String
+    let destination: TabDestination
+    let icon: String
+    let iconColor: Color
+    let title: String
+    let subtitle: String
+    let subtitleColor: Color
 }
 
 struct VisualEffectBackground: NSViewRepresentable {
@@ -147,30 +147,137 @@ struct WidgetView: View {
     @ObservedObject var system: SystemMonitor
     @ObservedObject var docker: DockerManager
     @ObservedObject var chrome: ChromeManager
+    @ObservedObject var configStore: ConfigStore
+    @ObservedObject var pluginManager: PluginManager
     @ObservedObject var uiState: WidgetUIState
+    var dockerInstalled: Bool
+    var chromeInstalled: Bool
     var onToggleFloat: () -> Void
     var onToggleCompact: () -> Void
-    var onActiveTabChanged: (WidgetTab, Bool) -> Void
+    var onReloadConfig: () -> Void
+    var onActiveTabChanged: (TabDestination, Bool) -> Void
     var onQuit: () -> Void
 
-    @State private var selectedTab: WidgetTab = .overview
+    @State private var selectedTab: TabDestination = .overview
     @State private var dockerMode: DockerViewMode = .stacks
     @State private var chromeMode: ChromeViewMode = .processes
     @State private var confirmStopAll: Bool = false
+    @State private var pendingPluginConfirmKey: String?
     @State private var chromeSearch: String = ""
     @State private var advisorBanner: String?
     @State private var busyActionID: String?
     @State private var expandedPID: Int32?
+    @State private var expandedPluginItemID: String?
 
     private var r: PowerReading { power.reading }
     private var m: SystemMetrics { system.metrics }
 
+    private var dockerActive: Bool {
+        configStore.isModuleActive(configStore.config.modules.docker, autoDetected: dockerInstalled)
+    }
+
+    private var chromeActive: Bool {
+        configStore.isModuleActive(configStore.config.modules.chrome, autoDetected: chromeInstalled)
+    }
+
     private var recommendations: [RecommendationItem] {
-        AdvisorEngine.evaluate(power: r, system: m, docker: docker, chrome: chrome)
+        AdvisorEngine.evaluate(
+            power: r,
+            system: m,
+            docker: docker,
+            chrome: chrome,
+            plugins: pluginManager,
+            config: configStore.config,
+            dockerActive: dockerActive,
+            chromeActive: chromeActive
+        )
     }
 
     private var criticalOrWarningCount: Int {
         recommendations.filter { $0.severity >= .warning }.count
+    }
+
+    private var visibleTabs: [TabItemDescriptor] {
+        var list: [TabItemDescriptor] = [
+            TabItemDescriptor(destination: .overview, title: "Home", icon: "gauge.with.dots.needle.33percent", badgeText: nil, badgeColor: .clear),
+            TabItemDescriptor(
+                destination: .advisor,
+                title: "Fix",
+                icon: "wand.and.stars",
+                badgeText: recommendations.isEmpty ? nil : "\(recommendations.count)",
+                badgeColor: criticalOrWarningCount > 0 ? .orange : .cyan
+            ),
+            TabItemDescriptor(destination: .power, title: "Power", icon: "bolt.fill", badgeText: nil, badgeColor: .clear)
+        ]
+
+        if dockerActive {
+            list.append(TabItemDescriptor(
+                destination: .docker,
+                title: "Docker",
+                icon: "shippingbox.fill",
+                badgeText: (docker.isDaemonRunning && docker.runningCount > 0) ? "\(docker.runningCount)" : nil,
+                badgeColor: docker.unhealthyCount > 0 ? .orange : Color.primary.opacity(0.28)
+            ))
+        }
+
+        if chromeActive {
+            list.append(TabItemDescriptor(destination: .chrome, title: "Chrome", icon: "globe", badgeText: nil, badgeColor: .clear))
+        }
+
+        list.append(TabItemDescriptor(destination: .procs, title: "Procs", icon: "cpu", badgeText: nil, badgeColor: .clear))
+
+        for plugin in pluginManager.plugins {
+            let badge = plugin.payload?.badge
+            let color = PluginManager.parseColor(plugin.payload?.badgeColor) ?? .cyan
+            list.append(TabItemDescriptor(
+                destination: .plugin(plugin.id),
+                title: plugin.manifest.title,
+                icon: plugin.manifest.icon,
+                badgeText: (badge?.isEmpty == false) ? badge : nil,
+                badgeColor: color
+            ))
+        }
+        return list
+    }
+
+    private var homeSummaryTiles: [SummaryTileDescriptor] {
+        var tiles: [SummaryTileDescriptor] = []
+        if dockerActive {
+            tiles.append(SummaryTileDescriptor(
+                id: "builtin-docker",
+                destination: .docker,
+                icon: "shippingbox.fill",
+                iconColor: docker.isDaemonRunning ? .cyan : .secondary,
+                title: docker.isDaemonRunning ? "Docker: \(docker.runningCount) up" : "Docker: Off",
+                subtitle: docker.unhealthyCount > 0 ? "\(docker.unhealthyCount) unhealthy" : "\(docker.stacks.count) stacks",
+                subtitleColor: docker.unhealthyCount > 0 ? .orange : .secondary
+            ))
+        }
+        if chromeActive {
+            tiles.append(SummaryTileDescriptor(
+                id: "builtin-chrome",
+                destination: .chrome,
+                icon: "globe",
+                iconColor: m.chromeMemGB > 5 ? .orange : .blue,
+                title: m.chromeProcCount > 0 ? String(format: "Chrome: %.1fG", m.chromeMemGB) : "Chrome: Off",
+                subtitle: m.chromeProcCount > 0 ? "\(m.chromeProcCount) procs · tabs" : "Manage tabs",
+                subtitleColor: .secondary
+            ))
+        }
+        for plugin in pluginManager.plugins where plugin.manifest.wantsSummaryCard {
+            let p = plugin.payload
+            let accent = PluginManager.parseColor(p?.badgeColor) ?? .teal
+            tiles.append(SummaryTileDescriptor(
+                id: "plugin-\(plugin.id)",
+                destination: .plugin(plugin.id),
+                icon: plugin.manifest.icon,
+                iconColor: plugin.lastError != nil ? .orange : accent,
+                title: p?.summary ?? plugin.manifest.title,
+                subtitle: plugin.lastError != nil ? "Plugin error" : (p?.subtitle ?? "Click to view"),
+                subtitleColor: plugin.lastError != nil ? .orange : .secondary
+            ))
+        }
+        return tiles
     }
 
     private var powerAccent: Color {
@@ -237,11 +344,17 @@ struct WidgetView: View {
                         case .power:
                             powerTab
                         case .docker:
-                            dockerTab
+                            if dockerActive { dockerTab } else { overviewTab }
                         case .chrome:
-                            chromeTab
+                            if chromeActive { chromeTab } else { overviewTab }
                         case .procs:
                             procsTab
+                        case .plugin(let id):
+                            if let plugin = pluginManager.plugins.first(where: { $0.id == id }) {
+                                pluginTab(plugin)
+                            } else {
+                                overviewTab
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -258,6 +371,7 @@ struct WidgetView: View {
         .onChange(of: selectedTab) { _, newTab in
             syncTabPolling(compact: uiState.isCompact, tab: newTab)
             if newTab != .docker { confirmStopAll = false }
+            pendingPluginConfirmKey = nil
         }
         .onChange(of: uiState.isCompact) { _, compact in
             syncTabPolling(compact: compact, tab: selectedTab)
@@ -265,6 +379,9 @@ struct WidgetView: View {
         .contextMenu {
             Button(uiState.isCompact ? "Expand Dashboard" : "Compact Mode") { onToggleCompact() }
             Button(uiState.floatOnTop ? "Pin to Desktop Level" : "Float Above Windows") { onToggleFloat() }
+            Divider()
+            Button("Open Config & Plugins Folder…") { configStore.openConfigFolder() }
+            Button("Reload Config & Plugins") { onReloadConfig() }
             Divider()
             Button("Refresh Every 1s") { power.refreshInterval = 1.0 }
             Button("Refresh Every 2.5s") { power.refreshInterval = 2.5 }
@@ -274,13 +391,16 @@ struct WidgetView: View {
         }
     }
 
-    private func syncTabPolling(compact: Bool, tab: WidgetTab) {
+    private func syncTabPolling(compact: Bool, tab: TabDestination) {
         docker.isDockerTabActive = (!compact && tab == .docker)
         chrome.isChromeTabActive = (!compact && tab == .chrome)
+        if !compact, case .plugin(let id) = tab {
+            pluginManager.pollPlugin(id: id, force: true)
+        }
         onActiveTabChanged(tab, compact)
     }
 
-    // MARK: - Header & Tabs
+    // MARK: - Header & Dynamic Tabs
 
     private var headerRow: some View {
         HStack(spacing: 6) {
@@ -293,7 +413,7 @@ struct WidgetView: View {
                 .foregroundColor(powerAccent)
                 .lineLimit(1)
 
-            if r.cpuSpeedLimit < 95 {
+            if r.cpuSpeedLimit < configStore.config.thresholds.cpuThrottlePercent {
                 Text("THROTTLED \(r.cpuSpeedLimit)%")
                     .font(.system(size: 8.5, weight: .bold))
                     .padding(.horizontal, 5)
@@ -336,55 +456,66 @@ struct WidgetView: View {
         }
     }
 
+    @ViewBuilder
     private var tabBar: some View {
-        HStack(spacing: 3) {
-            ForEach(WidgetTab.allCases, id: \.self) { tab in
-                let active = selectedTab == tab
-                Button(action: { selectedTab = tab }) {
-                    VStack(spacing: 2) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                                .frame(height: 13)
-
-                            if tab == .advisor && recommendations.count > 0 {
-                                Text("\(recommendations.count)")
-                                    .font(.system(size: 7.5, weight: .bold, design: .rounded))
-                                    .padding(.horizontal, 3.5)
-                                    .padding(.vertical, 0.5)
-                                    .background(criticalOrWarningCount > 0 ? Color.orange : Color.cyan)
-                                    .foregroundColor(.black)
-                                    .clipShape(Capsule())
-                                    .offset(x: 11, y: -4)
-                            } else if tab == .docker && docker.isDaemonRunning && docker.runningCount > 0 {
-                                Text("\(docker.runningCount)")
-                                    .font(.system(size: 7.5, weight: .bold, design: .rounded))
-                                    .padding(.horizontal, 3)
-                                    .padding(.vertical, 0.5)
-                                    .background(docker.unhealthyCount > 0 ? Color.orange : Color.primary.opacity(0.28))
-                                    .foregroundColor(docker.unhealthyCount > 0 ? .black : .primary)
-                                    .clipShape(Capsule())
-                                    .offset(x: 12, y: -4)
-                            }
-                        }
-
-                        Text(tab.rawValue)
-                            .font(.system(size: 9.5, weight: active ? .semibold : .medium))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(active ? Color.primary.opacity(0.16) : Color.clear)
-                    .foregroundColor(active ? .primary : .secondary)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .contentShape(Rectangle())
+        let tabs = visibleTabs
+        if tabs.count <= 6 {
+            HStack(spacing: 3) {
+                ForEach(tabs) { tab in
+                    tabButton(tab, minWidth: nil)
                 }
-                .buttonStyle(TactileButtonStyle())
             }
+            .padding(3)
+            .background(Color.primary.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 3) {
+                    ForEach(tabs) { tab in
+                        tabButton(tab, minWidth: 54)
+                    }
+                }
+                .padding(3)
+            }
+            .background(Color.primary.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
-        .padding(3)
-        .background(Color.primary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func tabButton(_ tab: TabItemDescriptor, minWidth: CGFloat?) -> some View {
+        let active = selectedTab == tab.destination
+        return Button(action: { selectedTab = tab.destination }) {
+            VStack(spacing: 2) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: tab.icon)
+                        .font(.system(size: 11, weight: active ? .semibold : .regular))
+                        .frame(height: 13)
+
+                    if let badge = tab.badgeText {
+                        Text(badge)
+                            .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                            .padding(.horizontal, 3.5)
+                            .padding(.vertical, 0.5)
+                            .background(tab.badgeColor)
+                            .foregroundColor(tab.badgeColor == .orange || tab.badgeColor == .cyan || tab.badgeColor == .yellow || tab.badgeColor == .green ? .black : .primary)
+                            .clipShape(Capsule())
+                            .offset(x: 11, y: -4)
+                    }
+                }
+
+                Text(tab.title)
+                    .font(.system(size: 9.5, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .frame(minWidth: minWidth, maxWidth: minWidth == nil ? .infinity : nil)
+            .padding(.horizontal, minWidth == nil ? 0 : 4)
+            .padding(.vertical, 5)
+            .background(active ? Color.primary.opacity(0.16) : Color.clear)
+            .foregroundColor(active ? .primary : .secondary)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactileButtonStyle())
     }
 
     // MARK: - Compact View
@@ -427,7 +558,7 @@ struct WidgetView: View {
             HStack(spacing: 6) {
                 MetricPill(label: "CPU", value: String(format: "%.0f%%", m.cpuTotalPercent), color: m.cpuTotalPercent > 75 ? .orange : .primary)
                 MetricPill(label: "RAM", value: String(format: "%.0f%%", m.memUsedPercent), color: m.memUsedPercent > 85 ? .orange : .primary)
-                MetricPill(label: "SWAP", value: String(format: "%.1fG", m.swapUsedGB), color: m.swapUsedGB > 4 ? .red : .primary)
+                MetricPill(label: "SWAP", value: String(format: "%.1fG", m.swapUsedGB), color: m.swapUsedGB > configStore.config.thresholds.swapWarningGB ? .red : .primary)
                 MetricPill(label: "FIXES", value: "\(recommendations.count)", color: criticalOrWarningCount > 0 ? .orange : .green)
             }
         }
@@ -480,7 +611,7 @@ struct WidgetView: View {
                                 .foregroundColor(.secondary)
                             Text("\(r.cpuSpeedLimit)%")
                                 .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .foregroundColor(r.cpuSpeedLimit < 95 ? .red : .green)
+                                .foregroundColor(r.cpuSpeedLimit < configStore.config.thresholds.cpuThrottlePercent ? .red : .green)
                             Text("· Up \(m.uptimeFormatted)")
                                 .font(.system(size: 9.5))
                                 .foregroundColor(.secondary)
@@ -492,7 +623,7 @@ struct WidgetView: View {
                 .background(Color.primary.opacity(0.06))
                 .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                // 2x2 Performance Grid
+                // 2x2 Core Performance Grid
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
                     perfCard(
                         title: "CPU",
@@ -513,14 +644,14 @@ struct WidgetView: View {
                         value: String(format: "%.1f GB", m.swapUsedGB),
                         subtitle: m.swapTotalGB > 0 ? String(format: "of %.0f GB allocated", m.swapTotalGB) : "No swap active",
                         fraction: m.swapTotalGB > 0 ? (m.swapUsedGB / m.swapTotalGB) : 0,
-                        color: m.swapUsedGB > 6 ? .red : (m.swapUsedGB > 2 ? .orange : .green)
+                        color: m.swapUsedGB > configStore.config.thresholds.swapCriticalGB ? .red : (m.swapUsedGB > configStore.config.thresholds.swapWarningGB ? .orange : .green)
                     )
                     perfCard(
                         title: "DISK",
                         value: String(format: "%.0f GB free", m.diskFreeGB),
                         subtitle: String(format: "%.0f%% used of %.0f GB", m.diskUsedPercent, m.diskTotalGB),
                         fraction: m.diskUsedPercent / 100.0,
-                        color: m.diskUsedPercent > 92 ? .red : (m.diskUsedPercent > 85 ? .orange : .teal)
+                        color: m.diskUsedPercent > 92 ? .red : (m.diskUsedPercent > configStore.config.thresholds.diskWarningPercent ? .orange : .teal)
                     )
                 }
 
@@ -543,60 +674,42 @@ struct WidgetView: View {
                 .background(Color.primary.opacity(0.06))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                // Quick Shortcuts: Docker & Chrome side-by-side
-                HStack(spacing: 7) {
-                    Button(action: { selectedTab = .docker }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "shippingbox.fill")
-                                .font(.system(size: 12))
-                                .foregroundColor(docker.isDaemonRunning ? .cyan : .secondary)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(docker.isDaemonRunning ? "Docker: \(docker.runningCount) up" : "Docker: Off")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(.primary)
-                                Text(docker.unhealthyCount > 0 ? "\(docker.unhealthyCount) unhealthy" : "\(docker.stacks.count) stacks")
-                                    .font(.system(size: 9))
-                                    .foregroundColor(docker.unhealthyCount > 0 ? .orange : .secondary)
+                // Dynamic Module & Plugin Summary Tiles
+                if !homeSummaryTiles.isEmpty {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                        ForEach(homeSummaryTiles) { tile in
+                            Button(action: { selectedTab = tile.destination }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: tile.icon)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(tile.iconColor)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(tile.title)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Text(tile.subtitle)
+                                            .font(.system(size: 9))
+                                            .foregroundColor(tile.subtitleColor)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 2)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 8)
+                                .background(Color.primary.opacity(0.07))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .contentShape(Rectangle())
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.secondary)
+                            .buttonStyle(TactileButtonStyle())
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 8)
-                        .background(Color.primary.opacity(0.07))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-
-                    Button(action: { selectedTab = .chrome }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "globe")
-                                .font(.system(size: 12))
-                                .foregroundColor(m.chromeMemGB > 5 ? .orange : .blue)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(m.chromeProcCount > 0 ? String(format: "Chrome: %.1fG", m.chromeMemGB) : "Chrome: Off")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundColor(.primary)
-                                Text(m.chromeProcCount > 0 ? "\(m.chromeProcCount) procs · tabs" : "Manage tabs")
-                                    .font(.system(size: 9))
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 8)
-                        .background(Color.primary.opacity(0.07))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
                 }
 
-                // Clickable top recommendation banner -> opens Fix tab
+                // Top Recommendation Banner
                 if let top = recommendations.first {
                     Button(action: { selectedTab = .advisor }) {
                         HStack(spacing: 7) {
@@ -621,8 +734,9 @@ struct WidgetView: View {
                         .padding(.vertical, 7)
                         .background(top.severity.color.opacity(0.14))
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle())
                 }
             }
         }
@@ -636,7 +750,7 @@ struct WidgetView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(recommendations.isEmpty ? "System Looks Healthy" : "\(recommendations.count) Actionable Recommendation\(recommendations.count == 1 ? "" : "s")")
                         .font(.system(size: 11, weight: .semibold))
-                    Text("Live checks across Power, CPU, RAM, Chrome & Docker")
+                    Text("Live checks across Core, Modules & Plugins")
                         .font(.system(size: 9))
                         .foregroundColor(.secondary)
                 }
@@ -645,15 +759,17 @@ struct WidgetView: View {
                     power.refresh()
                     system.refreshMetrics()
                     system.refreshProcesses()
-                    docker.refresh(includeStats: false)
+                    if dockerActive { docker.refresh(includeStats: false) }
+                    pluginManager.pollDuePlugins(activePluginID: nil)
                 }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.08))
                         .clipShape(Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle())
                 .help("Re-scan system metrics")
             }
 
@@ -682,7 +798,7 @@ struct WidgetView: View {
                         .foregroundColor(.green)
                     Text("No active bottlenecks detected")
                         .font(.system(size: 12.5, weight: .semibold))
-                    Text("Power, CPU speed, swap, Chrome, and Docker all look healthy right now.")
+                    Text("Power, CPU speed, swap, enabled modules, and plugins all look healthy right now.")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -743,8 +859,9 @@ struct WidgetView: View {
                         .background(action.tint.opacity(0.20))
                         .foregroundColor(action.tint)
                         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle())
                     .disabled(busyActionID != nil)
                 }
                 Spacer(minLength: 0)
@@ -765,15 +882,15 @@ struct WidgetView: View {
             selectedTab = tab
         case .killPID(let pid):
             system.terminatePID(pid)
-            showAdvisorMessage("Sent quit signal to Chrome tab renderer (PID \(pid))")
+            showAdvisorMessage("Sent quit signal to PID \(pid)")
         case .restartBluetooth:
             busyActionID = action.id
             system.restartBluetoothDaemon { msg in
                 busyActionID = nil
                 showAdvisorMessage(msg)
             }
-        case .quitAmphetamine:
-            system.quitAmphetamine { msg in
+        case .quitApp(let pid, let name):
+            system.quitAppByPID(pid, name: name) { msg in
                 showAdvisorMessage(msg)
             }
         case .openChromeDiscards:
@@ -805,6 +922,12 @@ struct WidgetView: View {
             }
         case .promptRestart:
             system.promptSystemRestart { msg in
+                showAdvisorMessage(msg)
+            }
+        case .runPluginAction(let pluginID, let spec):
+            busyActionID = action.id
+            pluginManager.runAction(pluginID: pluginID, action: spec) { msg in
+                busyActionID = nil
                 showAdvisorMessage(msg)
             }
         }
@@ -900,7 +1023,7 @@ struct WidgetView: View {
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     MetricPill(label: "BATTERY CHARGE", value: "\(r.batteryPercent)%", color: r.batteryPercent <= 10 ? .red : .primary)
-                    MetricPill(label: "CPU SPEED CAP", value: "\(r.cpuSpeedLimit)%", color: r.cpuSpeedLimit < 95 ? .red : .green)
+                    MetricPill(label: "CPU SPEED CAP", value: "\(r.cpuSpeedLimit)%", color: r.cpuSpeedLimit < configStore.config.thresholds.cpuThrottlePercent ? .red : .green)
                     MetricPill(label: "PACK VOLTAGE / CUR", value: String(format: "%.2fV · %dmA", r.batteryVoltageV, r.batteryCurrentMA), color: .primary)
                     MetricPill(label: "BATTERY TEMP", value: String(format: "%.1f °C", r.batteryTempC), color: r.batteryTempC > 38 ? .orange : .primary)
                     MetricPill(label: "BATTERY HEALTH", value: "\(r.healthPercent)% (\(r.maxCapacityMAh) mAh)", color: r.healthPercent < 80 ? .orange : .green)
@@ -929,11 +1052,12 @@ struct WidgetView: View {
                 Button(action: { docker.refresh(includeStats: true) }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.08))
                         .clipShape(Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle())
                 .help("Refresh Docker status & stats")
 
                 if docker.isDaemonRunning {
@@ -953,8 +1077,9 @@ struct WidgetView: View {
                                 .background(confirmStopAll ? Color.red.opacity(0.35) : Color.orange.opacity(0.22))
                                 .foregroundColor(confirmStopAll ? .red : .orange)
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileButtonStyle())
                         .disabled(docker.busyTargets.contains("all"))
                     }
 
@@ -962,11 +1087,12 @@ struct WidgetView: View {
                         Image(systemName: "power")
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundColor(.red)
-                            .frame(width: 22, height: 22)
+                            .frame(width: 24, height: 24)
                             .background(Color.red.opacity(0.15))
                             .clipShape(Circle())
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle())
                     .help("Quit Docker Desktop")
                 } else {
                     Button("Start Docker") { docker.openDockerDesktop() }
@@ -1141,7 +1267,6 @@ struct WidgetView: View {
 
     private var chromeTab: some View {
         VStack(alignment: .leading, spacing: 7) {
-            // Mode Switcher + Actions
             HStack(spacing: 6) {
                 Picker("", selection: $chromeMode) {
                     ForEach(ChromeViewMode.allCases, id: \.self) { mode in
@@ -1173,7 +1298,7 @@ struct WidgetView: View {
                             .foregroundColor(.orange)
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TactileButtonStyle())
                     .help("Close duplicate tabs with identical URLs (keeps one copy)")
                 }
 
@@ -1186,27 +1311,26 @@ struct WidgetView: View {
                         .foregroundColor(.blue)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle())
                 .help("Open chrome://discards to inspect & sleep heavy tabs without closing them")
 
                 Button(action: { chrome.refreshAll() }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.08))
                         .clipShape(Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle())
                 .help("Refresh Chrome tabs & processes")
             }
 
-            // Live Breakdown Strip (Tabs vs Extensions vs Core)
             if !chrome.processes.isEmpty {
                 HStack(spacing: 6) {
                     Text(String(format: "Total %.1fG", m.chromeMemGB))
                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    Text("·")
-                        .foregroundColor(.secondary)
+                    Text("·").foregroundColor(.secondary)
                     Text(String(format: "Tabs %.1fG", chrome.tabsMemGB))
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundColor(.blue)
@@ -1336,7 +1460,7 @@ struct WidgetView: View {
                     chrome.killChromeProcess(p)
                 }
             } else {
-                Color.clear.frame(width: 22, height: 22)
+                Color.clear.frame(width: 24, height: 24)
             }
         }
         .padding(.horizontal, 8)
@@ -1471,14 +1595,211 @@ struct WidgetView: View {
         }
     }
 
-    private func tinyTag(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 7.5, weight: .bold))
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
-            .background(color.opacity(0.2))
-            .foregroundColor(color)
-            .clipShape(Capsule())
+    // MARK: - External Script Plugin Tab
+
+    private func pluginTab(_ plugin: LoadedPlugin) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: plugin.manifest.icon)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.cyan)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(plugin.payload?.summary ?? plugin.manifest.title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                    Text(plugin.payload?.subtitle ?? "Plugin: \(plugin.manifest.id)")
+                        .font(.system(size: 9))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+
+                Button(action: { configStore.openConfigFolder() }) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(TactileButtonStyle())
+                .help("Open config & plugins folder")
+
+                Button(action: { pluginManager.pollPlugin(id: plugin.id, force: true) }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.08))
+                        .clipShape(Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(TactileButtonStyle())
+                .help("Refresh plugin")
+            }
+
+            if let msg = pluginManager.lastMessage {
+                Text(msg)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(.cyan)
+                    .lineLimit(1)
+            }
+
+            if let err = plugin.lastError {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Plugin Error")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.orange)
+                    Text(err)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            let items = plugin.payload?.items ?? []
+            if items.isEmpty && plugin.lastError == nil {
+                VStack(spacing: 6) {
+                    Spacer()
+                    Image(systemName: plugin.manifest.icon)
+                        .font(.system(size: 24))
+                        .foregroundColor(.secondary)
+                    Text(plugin.lastUpdated == nil ? "Loading \(plugin.manifest.title)…" : "No active items")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 5) {
+                        ForEach(items) { item in
+                            pluginItemRow(pluginID: plugin.id, item: item)
+                        }
+                    }
+                    .padding(.trailing, 2)
+                }
+            }
+        }
+    }
+
+    private func pluginItemRow(pluginID: String, item: PluginListItem) -> some View {
+        let rowKey = "\(pluginID):\(item.id)"
+        let isExpanded = expandedPluginItemID == rowKey
+        let statusColor: Color = {
+            switch item.status?.lowercased() {
+            case "ok", "running", "healthy": return .green
+            case "warn", "warning": return .orange
+            case "error", "unhealthy": return .red
+            default: return .gray.opacity(0.6)
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7, height: 7)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(item.title)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let tag = item.tag, !tag.isEmpty {
+                            tinyTag(tag, color: statusColor)
+                        }
+                    }
+                    if let sub = item.subtitle, !sub.isEmpty {
+                        Text(sub)
+                            .font(.system(size: 9))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if let actions = item.actions {
+                    ForEach(actions, id: \.stableID) { act in
+                        let busyKey = "\(pluginID):\(act.stableID)"
+                        let confirmKey = "\(rowKey):\(act.stableID)"
+                        let isBusy = pluginManager.busyActionKey == busyKey
+                        let isConfirming = pendingPluginConfirmKey == confirmKey
+                        let tint = PluginManager.parseColor(act.tint) ?? .blue
+
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.7)
+                        } else if isConfirming {
+                            Button(action: {
+                                pendingPluginConfirmKey = nil
+                                pluginManager.runAction(pluginID: pluginID, action: act)
+                            }) {
+                                Text("Confirm?")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(Color.red.opacity(0.32))
+                                    .foregroundColor(.red)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(TactileButtonStyle())
+                        } else if let icon = act.icon, !icon.isEmpty {
+                            smallActionBtn(icon: icon, color: tint, help: act.label) {
+                                if act.needsConfirm {
+                                    pendingPluginConfirmKey = confirmKey
+                                } else {
+                                    pluginManager.runAction(pluginID: pluginID, action: act)
+                                }
+                            }
+                        } else {
+                            Button(action: {
+                                if act.needsConfirm {
+                                    pendingPluginConfirmKey = confirmKey
+                                } else {
+                                    pluginManager.runAction(pluginID: pluginID, action: act)
+                                }
+                            }) {
+                                Text(act.label)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(tint.opacity(0.20))
+                                    .foregroundColor(tint)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            .buttonStyle(TactileButtonStyle())
+                        }
+                    }
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if item.detail != nil {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        expandedPluginItemID = isExpanded ? nil : rowKey
+                    }
+                }
+            }
+
+            if isExpanded, let detail = item.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 9))
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 14)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(isExpanded ? 0.10 : 0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     // MARK: - Top Processes Tab
@@ -1504,11 +1825,12 @@ struct WidgetView: View {
                 Button(action: { system.refreshProcesses() }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.08))
                         .clipShape(Circle())
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TactileButtonStyle())
             }
 
             ScrollView {
@@ -1583,7 +1905,7 @@ struct WidgetView: View {
                     Image(systemName: isExpanded ? "chevron.up" : "info.circle")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 24, height: 24)
                 }
             }
             .contentShape(Rectangle())
@@ -1628,7 +1950,7 @@ struct WidgetView: View {
                                 .background(Color.primary.opacity(0.10))
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(TactileButtonStyle())
 
                         if proc.name == "bluetoothd" {
                             Button(action: {
@@ -1642,8 +1964,8 @@ struct WidgetView: View {
                                     .foregroundColor(.blue)
                                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
-                            .buttonStyle(.plain)
-                        } else if proc.category == .docker {
+                            .buttonStyle(TactileButtonStyle())
+                        } else if proc.category == .docker && dockerActive {
                             Button(action: { selectedTab = .docker }) {
                                 Label("Manage Docker", systemImage: "shippingbox.fill")
                                     .font(.system(size: 9, weight: .semibold))
@@ -1653,7 +1975,7 @@ struct WidgetView: View {
                                     .foregroundColor(.cyan)
                                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileButtonStyle())
                         } else if proc.canTerminate {
                             Button(action: { system.terminateProcess(proc) }) {
                                 Label("Quit Process", systemImage: "xmark.circle")
@@ -1664,7 +1986,7 @@ struct WidgetView: View {
                                     .foregroundColor(.red)
                                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileButtonStyle())
                         }
                         Spacer()
                     }
@@ -1676,6 +1998,16 @@ struct WidgetView: View {
         .padding(.vertical, 6)
         .background(Color.primary.opacity(isExpanded ? 0.10 : 0.06))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private func tinyTag(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 7.5, weight: .bold))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(color.opacity(0.2))
+            .foregroundColor(color)
+            .clipShape(Capsule())
     }
 
     private func smallActionBtn(icon: String, color: Color, help: String, action: @escaping () -> Void) -> some View {
