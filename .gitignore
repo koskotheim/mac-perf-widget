@@ -1,0 +1,8 @@
+# Build output
+*.app/
+.build/
+
+# macOS
+.DS_Store
+*.swp
+*~
